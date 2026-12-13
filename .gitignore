@@ -1,0 +1,14 @@
+data/
+*.gz
+*.zip
+__pycache__/
+*.pyc
+/tmp/
+target/
+go/bin/
+kotlin/build/
+kotlin/.gradle/
+kotlin/.kotlin/
+results/
+.bench-run-id
+erlang/ebin/

@@ -1,0 +1,41 @@
+#!/bin/bash
+set -u
+if [ -e /var/bench/started ]; then
+  exit 0
+fi
+DEST="gs://${bucket}/results/${run_id}"
+mkdir -p /var/bench/results /opt/stock-proto
+touch /var/bench/started
+gcloud storage cp "gs://${bucket}/${src}" /var/bench/src.tgz
+tar xzf /var/bench/src.tgz -C /opt/stock-proto
+(
+  while true; do
+    sleep 60
+    gcloud storage rsync --recursive /var/bench/results "$DEST" > /dev/null 2>&1
+  done
+) &
+SYNC_PID=$!
+cd /opt/stock-proto
+%{ if phases != "" ~}
+export PHASES="${phases}"
+%{ endif ~}
+%{ for k, v in env ~}
+export ${k}="${v}"
+%{ endfor ~}
+if [ -x compare/run_cloud.sh ]; then
+  RESULTS=/var/bench/results script -q -e -c "compare/run_cloud.sh" /var/bench/results/run.log
+  echo $? > /var/bench/results/exit_code
+else
+  echo "compare/run_cloud.sh is missing" > /var/bench/results/exit_code
+fi
+kill $SYNC_PID
+wait $SYNC_PID 2>/dev/null
+while pgrep -f "storage rsync" > /dev/null; do sleep 1; done
+(cd /var/bench/results && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+if gcloud storage rsync --recursive /var/bench/results "$DEST"; then
+  echo done > /var/bench/marker
+  gcloud storage cp /var/bench/marker "$DEST/DONE"
+else
+  echo failed > /var/bench/marker
+  gcloud storage cp /var/bench/marker "$DEST/FAILED"
+fi

@@ -1,0 +1,5 @@
+#!/bin/sh
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+jar=${STOCK_KT_JAR:-$root/kotlin/build/libs/stock-proto-kotlin.jar}
+exec java ${STOCK_JVM_OPTS:--Xmx13g} -jar "$jar" "$@"

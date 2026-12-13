@@ -1,0 +1,34 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: stock-__LANG__
+  labels:
+    app: stock-bench
+    lang: __LANG__
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: stock-bench
+        lang: __LANG__
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: stock
+          image: stock-bench/__LANG__:local
+          imagePullPolicy: Never
+          args: ["ingest", "--in", "/data/one.tsv", "--out", "/out"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+            - name: out
+              mountPath: /out
+      volumes:
+        - name: data
+          hostPath:
+            path: __DATA_DIR__
+            type: Directory
+        - name: out
+          emptyDir: {}

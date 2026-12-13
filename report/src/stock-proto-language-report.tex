@@ -1,0 +1,300 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=22mm]{geometry}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\usepackage{url}
+\makeatletter\g@addto@macro\UrlBreaks{\do\-\do\_}\makeatother
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{fg}{HTML}{020617}
+\definecolor{muted}{HTML}{475569}
+\definecolor{group}{HTML}{E8ECF1}
+\definecolor{refgray}{HTML}{84919E}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist{nosep,leftmargin=*}
+\newcommand{\unv}{\textsc{[unverified]}}
+\newcommand{\infr}{\textsc{[inferred]}}
+
+\title{stock-proto: performance of the Go, Rust, Kotlin and Erlang implementations on GCP}
+\author{Benchmark report, version 0.3}
+\date{13 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent stock-proto is a small event-sourced stock prototype implemented four times, in Go, Rust, Kotlin (JVM) and Erlang/OTP, with the same rules and the same routing. This report collects the cloud measurements made between 12 and 13 December 2026 on one c3d-standard-16 VM: five short traffic scenes, a ramp that doubles the arrival rate every 10 seconds, the maximum batched throughput, and the highest sustained rate at four queue sizes. All inputs are synthetic. All four implementations pass every scene with a p99 lag of at most 14.09\,ms against a limit of 1,000\,ms. Go, Rust and Kotlin pass the doubling ramp up to 327,680 events/s; Erlang falls behind between 163,840 and 327,680 events/s. In the sustained-rate test Go, Rust and Kotlin reach the data-volume cap of 562,500 events/s at a queue of 8,192 messages. Erlang reaches about 250,000 events/s there after a fix to the measurement, and about 70,000 events/s at a queue of 32. The limits of these measurements are listed in Section~\ref{sec:limits}.
+\end{abstract}
+
+\section{Summary}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Test & Go & Rust & Kotlin & Erlang \\
+\midrule
+Five scenes, worst p99 lag & 5.90\,ms (overlap) & 7.05\,ms (overlap) & 14.09\,ms (purchase) & 13.62\,ms (overlap) \\
+Doubling ramp & pass to 327,680/s & pass to 327,680/s & pass to 327,680/s & late between 163,840 and 327,680/s \\
+Max throughput, batched & 2,222,918/s & 1,170,372/s & 2,530,965/s & 522,974/s \\
+Sustained rate, Q 256 & 536,132--544,921/s & 395,507--404,296/s & 483,398--492,187/s & 65,371--73,542/s (before fix) \\
+Sustained rate, Q 8,192 & $\geq$553,710/s (cap) & $\geq$553,710/s (cap) & $\geq$553,710/s (cap) & 247,613--255,350/s (after fix) \\
+\bottomrule
+\end{tabularx}
+\caption{Results at a glance. Rates are events per second. A range is ``last passing step to first late step''. ``Cap'' means no late step up to the data-volume cap, so the value is a lower bound.}
+\label{tab:summary}
+\end{table}
+
+\begin{itemize}
+\item At the traffic shapes of the scenes (up to about 5,000 arrivals in one second), the four languages are far inside the limit. The scenes do not separate them for selection.
+\item Separation appears only at sustained rates of tens to hundreds of thousands of events per second. There Go and Kotlin are the fastest, Rust follows, and Erlang is lowest.
+\item Go, Rust and Kotlin all hit the data-volume cap at the largest queue, so their order there is not measured.
+\item Erlang's first sustained-rate result (about 60,000 to 70,000 events/s at every queue) was mostly a measurement artifact: the stage timeout included about 266\,s of input loading. After the fix, Erlang at Q 8,192 is about 3.4 times higher. The Q 32 result is a real limit of the one-message-per-event path.
+\end{itemize}
+
+\section{What was measured}
+
+\subsection{System under test}
+
+Each implementation reads an input file of events (one stock change per line), routes each event to one of 8 shards by store, applies the stock rules in the shard, and writes a balance and an append-only history. One sender feeds all shards through a bounded queue per shard (Figure~\ref{fig:pipeline}). The four implementations follow the same rules as a Python reference implementation and produce the same outputs on the repository's test data. Databases, HTTP and durable queues are out of scope: state is in memory and history is written to local files.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=6mm and 6mm,
+  box/.style={draw=black,line width=0.4pt,fill=white,minimum height=9mm,minimum width=22mm,align=center,font=\small},
+  q/.style={draw=black,line width=0.4pt,fill=white,minimum height=5mm,minimum width=14mm,font=\scriptsize},
+  arr/.style={-{Stealth[length=2mm]},line width=0.6pt,color=muted}]
+\node[box] (in) {input file\\\scriptsize synthetic events};
+\node[box,right=of in] (load) {loader\\\scriptsize parse, replicate};
+\node[box,right=of load] (send) {sender\\\scriptsize paced by rate\\[-1pt]\scriptsize or schedule};
+\node[q,right=12mm of send,yshift=9mm] (q1) {queue Q};
+\node[q,below=2mm of q1] (q2) {queue Q};
+\node[font=\scriptsize,below=0mm of q2] (dots) {$\vdots$ 8 shards};
+\node[box,right=8mm of q1,minimum width=18mm,minimum height=5mm,font=\scriptsize] (s1) {shard};
+\node[box,right=8mm of q2,minimum width=18mm,minimum height=5mm,font=\scriptsize] (s2) {shard};
+\node[box,right=10mm of s1,yshift=-3.5mm] (out) {balance\\history};
+\draw[arr] (in) -- (load);
+\draw[arr] (load) -- (send);
+\draw[arr] (send.east) -- ++(4mm,0) |- (q1.west);
+\draw[arr] (send.east) -- ++(4mm,0) |- (q2.west);
+\draw[arr] (q1) -- (s1);
+\draw[arr] (q2) -- (s2);
+\draw[arr] (s1.east) -- ++(3mm,0) |- (out.west);
+\draw[arr] (s2.east) -- ++(3mm,0) |- (out.west);
+\end{tikzpicture}
+\caption{Data path in all four implementations. The sender is one thread or process. Q is the queue size compared in Section~\ref{sec:queue}.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Environment}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X@{}}
+\toprule
+Item & Value \\
+\midrule
+Machine & GCP c3d-standard-16 (16 vCPU, 64\,GB), spot, us-central1-a, one fresh Debian 12 VM per run \\
+Toolchains & Go 1.24.7; Rust 1.100.1; Kotlin 2.5.0 on OpenJDK 21.0.13.1 (Temurin), \texttt{-Xmx13g}; Erlang/OTP 25 \\
+Shards & 8 for every language \\
+Input & Synthetic events from \texttt{synth/gen\_synth.py} (type A). Rate tests use 100 stores, 18,000,014 events; throughput uses 64 stores, 11,520,011 events \\
+Code & The code in this repository; the run IDs are listed in Table~\ref{tab:runs} \\
+\bottomrule
+\end{tabularx}
+\caption{Measurement environment.}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Run & Phases & Used in \\
+\midrule
+19771cd4 (12 Dec) & five scenes & Section~\ref{sec:scenes} \\
+c3d735b1 (12 Dec) & doubling ramp & Section~\ref{sec:rampd} \\
+e36147a9 (13 Dec) & throughput; rate at Q 32, 256, 2,048, 8,192 & Sections~\ref{sec:tput}, \ref{sec:queue} \\
+d0dc5533 (13 Dec) & Erlang rate at Q 32, 8,192 after the timeout fix & Section~\ref{sec:erlang} \\
+\bottomrule
+\end{tabular}
+\caption{Cloud runs. Each run ended with the VM, disk and address deleted and all result checksums verified.}
+\label{tab:runs}
+\end{table}
+
+\subsection{Tests and verdicts}
+
+\begin{description}[style=unboxed,leftmargin=0pt]
+\item[Scenes.] Five schedules from \texttt{synth/scenes.py} are replayed in real time (Table~\ref{tab:scenes}). Lag is measured from the scheduled arrival time to the time the event is applied. A run passes when at least 99\% of the events are applied within 1,000\,ms and every event is processed. The 1,000\,ms limit and 99\% share are provisional values.
+\item[Doubling ramp.] The arrival rate starts at 10 events/s and doubles every 10\,s for 16 steps, to 327,680 events/s (6,553,500 events). Each second's events are sent as one group per shard. The limit lies between the last step in which every second had 99\% within 1\,s and the first step in which a second fell below.
+\item[Max throughput.] All events are loaded, then sent in batches with no pacing. Two runs per language; the first is discarded, so one run is kept.
+\item[Sustained rate.] Events are sent one at a time at a fixed rate. A step is ``ok'' when, in its last 30 seconds, the p99 lag from scheduled time is at most 1,000\,ms and the backlog does not grow by more than 0.1\,s of arrivals. A 6-step bisection starts at half the upper bound. The upper bound is the lower of the language's max throughput and the data-volume cap (Section~\ref{sec:limits}).
+\end{description}
+
+\section{Results}
+
+\subsection{Five scenes}
+\label{sec:scenes}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Scene & Events & Peak/s & Go & Rust & Kotlin & Erlang \\
+\midrule
+calm (2/s, 5 min) & 600 & 2 & 0.98 & 0.10 & 0.41 & 0.50 \\
+peak (40/s, 10 min) & 24,000 & 40 & 1.12 & 0.37 & 0.59 & 0.78 \\
+purchase (2/s + burst) & 5,600 & 5,002 & 4.67 & 6.96 & 14.09 & 10.67 \\
+overlap (40/s + burst) & 17,000 & 5,040 & 5.90 & 7.05 & 6.06 & 13.62 \\
+ramp (10 to 200/s) & 63,000 & 200 & 1.33 & 0.85 & 0.52 & 2.72 \\
+\bottomrule
+\end{tabular}
+\caption{p99 lag in ms from scheduled arrival to applied. All 20 runs passed with 100\% of events within 1,000\,ms. The burst is 5,000 events in second 60. Run 19771cd4, one run per cell.}
+\label{tab:scenes}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/fig-scenes-p99.pdf}
+\caption{p99 lag per scene and language on a log scale. The dashed line is the 1,000\,ms limit. The worst value, Kotlin in the purchase scene, is about 70 times below the limit.}
+\label{fig:scenes}
+\end{figure}
+
+The bursts (purchase and overlap) raise p99 from around 1\,ms to 5--14\,ms. The steady scenes stay near or below 1\,ms. Because every value is at least 70 times below the limit, these scenes show that the four languages handle the example traffic shapes; they do not rank them.
+
+\subsection{Doubling ramp}
+\label{sec:rampd}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/fig-rampd.pdf}
+\caption{Worst second in each step: share of events applied within 1\,s. Go, Rust and Kotlin stay at 100\% to the last step, and their lines lie under Erlang's. Erlang drops in the last step (327,680 events/s), where 15 of 17 seconds were below 99\%. Run c3d735b1, one run per language.}
+\label{fig:rampd}
+\end{figure}
+
+Go, Rust and Kotlin did not reach their limit in this test; the ramp ends at 327,680 events/s. Erlang processed every event but fell behind in the last step, so its limit for grouped sending is between 163,840 and 327,680 events/s. Doubling gives a range, not a point.
+
+\subsection{Maximum throughput}
+\label{sec:tput}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/fig-tput.pdf}
+\caption{Maximum batched throughput, 11,520,011 events, 8 shards. One kept run per language (run e36147a9). The Erlang re-run d0dc5533 gave 495,226 events/s.}
+\label{fig:tput}
+\end{figure}
+
+Kotlin and Go are close (2.5 and 2.2 million events/s), Rust is about half of them, and Erlang is about a fifth. Only one run per language was kept, so the spread between runs is not known \unv. Why Rust is lower than Go and Kotlin with batching was not investigated in the cloud \unv.
+
+\subsection{Sustained rate and queue size}
+\label{sec:queue}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}rllll@{}}
+\toprule
+Q & Go & Rust & Kotlin & Erlang \\
+\midrule
+32 & 342,773--351,562 & 246,093--254,882 & 395,507--404,296 & 57,199--65,371 \\
+256 & 536,132--544,921 & 395,507--404,296 & 483,398--492,187 & 65,371--73,542 \\
+2,048 & $\geq$553,710 (cap) & 483,398--492,187 & $\geq$553,710 (cap) & 57,199--65,371 \\
+8,192 & $\geq$553,710 (cap) & $\geq$553,710 (cap) & $\geq$553,710 (cap) & 65,371--73,542 \\
+\midrule
+\multicolumn{5}{@{}l}{Erlang after the timeout fix (run d0dc5533)} \\
+32 & & & & 69,640--77,378 \\
+8,192 & & & & 247,613--255,350 \\
+\bottomrule
+\end{tabular}
+\caption{Sustained rate in events/s, last ok step to first late step. Run e36147a9 unless noted.}
+\label{tab:queue}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{figs/fig-qcompare.pdf}
+\caption{Sustained rate (last ok step) against queue size. Hollow markers reached the data-volume cap and are lower bounds; they are shifted sideways slightly so that all three can be seen. The crosses are the Erlang re-run after the timeout fix, made only at Q 32 and 8,192, so no line joins them.}
+\label{fig:queue}
+\end{figure}
+
+Go, Rust and Kotlin rise with the queue size and all reach the cap at Q 8,192. The default queue in the code is 256. At Q 256 Rust reaches about 74\% of Go. On a local 4-vCPU machine, Rust's one-event-per-message path was about half of Go's; the profile pointed at the cost of waking threads on each hand-over, but the cause was not confirmed \unv. It was decided to compare all four at the same queue size and to add the deeper queues as a separate comparison, which is what Table~\ref{tab:queue} shows.
+
+\subsection{Erlang: the stage timeout and the re-run}
+\label{sec:erlang}
+
+In run e36147a9 Erlang stayed between 57,000 and 74,000 events/s at every queue, far below its max throughput of 523,000. The investigation found that the stage timeout, \texttt{total / rate * 2 + 30} seconds, was counted from process start, and Erlang spends about 266\,s loading and parsing the 18 million lines before the paced run starts (inferred from the killed stages, 264--291\,s, and about 293\,s at Q 2,048). A stage could then pass only below about 73,000 events/s at any queue (Figure~\ref{fig:budget}). The fix starts the stage timer at the start of the run and gives loading its own limit of 900\,s.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.9\linewidth]{figs/fig-erlang-budget.pdf}
+\caption{Time budget of one Erlang stage at Q 8,192 and 73,542 events/s. The run itself finished in 244.9\,s with no backlog, but load + run + finish passed the 518\,s limit. After the fix the same limit counts from the run start. Load 266\,s and finish about 10\,s are inferred \infr.}
+\label{fig:budget}
+\end{figure}
+
+After the fix, Erlang at Q 8,192 passes 247,613 events/s and fails at 255,350 on backlog growth only (p99 stays at 1,000\,ms or below). At Q 32 it moves only a little, to 69,640--77,378. There, each event is one message, a shard acknowledges every 8 messages, and one slow shard blocks the single sender for all shards; this is a real limit of that path. Erlang's input loading itself is slow (about 15\,\textmu s per line, single process); a faster loader would shorten runs but does not change the rate verdict after the fix.
+
+\subsection{Other findings}
+
+\begin{itemize}
+\item \textbf{Kotlin input size.} Kotlin first failed on the 18-million-event input with ``Required array size too large'': it read the whole file (about 2.7\,GiB \infr) into one array, and JVM arrays are limited to about 2\,GiB. The fix reads the input line by line; the results above use the fixed code.
+\item \textbf{Repetitions.} With one repetition the throughput summary fails, because the first run is discarded. Rate tests need at least two.
+\end{itemize}
+
+\section{Limits of these measurements}
+\label{sec:limits}
+
+\begin{enumerate}
+\item \textbf{Data-volume cap at 562,500 events/s.} A rate step needs at least 32 seconds (the setting \texttt{MIN\_STAGE\_SECONDS}: a 30-second judging window plus 2\,s), and the input has 18,000,014 events, so no rate above 18,000,014 / 32 $\approx$ 562,500 events/s can be tested. Go, Kotlin (Q 2,048 and 8,192) and Rust (Q 8,192) reached this cap. Their results are lower bounds, and their order at those queue sizes is not measured.
+\item \textbf{Erlang at Q 32 is a real limit; at Q 256 and 2,048 Erlang was not re-run.} The re-run covered only Q 32 and 8,192. The Q 256 and 2,048 values in Table~\ref{tab:queue} still include the load-time artifact.
+\item \textbf{Comparison at Q 256.} The main comparison keeps every language at the default queue of 256. The queue size in Erlang counts messages sent but not yet acknowledged, including those in processing; in the other three it counts messages waiting in the queue. This difference was kept, not aligned.
+\item \textbf{Production volume is not checked.} All inputs are synthetic, and the scene rates (2 and 40 per second, a burst of 5,000) are example values. Whether production traffic needs more than these rates, and how many stores peak at once, has been left for later.
+\item \textbf{One run per cell.} Scenes, the ramp and the rate searches were run once per language; max throughput kept one of two runs. Run-to-run variation is not measured \unv. The Erlang after-fix values come from a different run (d0dc5533) than the other languages (e36147a9).
+\item \textbf{One machine type.} All cloud results are from a 16-vCPU VM with 8 shards. Other core counts, a network in the data path, or a database were not measured.
+\item \textbf{Earlier local comparison.} An earlier local comparison of Go and Rust on a 4-core container used a different input and other settings, and its numbers are not used here. It suggested that Go's tail latency grows with very large in-memory state, possibly because of garbage collection \unv. In that comparison Rust was faster than Go with batched sending, the opposite of the cloud order in Section~\ref{sec:tput}; the cause of the difference was not investigated \unv.
+\end{enumerate}
+
+\section{Reading for language selection}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+Language & What the measurements show & Caveats \\
+\midrule
+Go & Highest sustained rate at Q 256; at the cap from Q 2,048. Max throughput 2.2\,M/s. Scenes $\leq$5.9\,ms & Order against Kotlin and Rust above the cap is not measured \\
+Rust & Lowest scene lag in calm and peak. Reaches the cap at Q 8,192. Max throughput 1.2\,M/s & One-event-per-message path is slower than Go at small queues; cause unconfirmed \unv \\
+Kotlin & Highest max throughput (2.5\,M/s) and highest rate at Q 32. At the cap from Q 2,048 & Worst scene p99 (14.09\,ms, purchase). Needed a fix to load inputs over 2\,GiB. Heap set to 13\,GB \\
+Erlang & Passes all scenes. About 250,000/s sustained at Q 8,192 after the fix & Lowest in every high-rate test. Slow input loading. Q 32 limit near 70,000/s \\
+\bottomrule
+\end{tabularx}
+\caption{What each language's results mean for the choice.}
+\end{table}
+
+If the required rate is in the range of the scenes (thousands of events per second at peak), any of the four meets the provisional 1\,s target with a large margin, and the choice can rest on other grounds such as team skills and operations. If sustained rates of several hundred thousand events per second per node are needed, Go and Kotlin have the most headroom in these tests, Rust needs a deep queue to match them, and Erlang reaches less than half of the cap. The required rate itself is not yet known (limit 4), so this reading depends on that number.
+
+\section{Open items}
+
+\begin{itemize}
+\item Fix the required peak rate and the acceptable lag from production volume.
+\item To rank Go, Rust and Kotlin above 562,500 events/s, use more input events (and memory) or a shorter judging window.
+\item Re-run Erlang at Q 256 and 2,048 with the fixed timeout, and repeat runs to measure variation.
+\end{itemize}
+
+\appendix
+\section{Sources}
+
+\begin{itemize}
+\item Results and working notes: the raw result files and notes are not published.
+\item Figures: \path{report/src/make_figures.py}, run as \texttt{python3 -I make\_figures.py RESULTS figs}. It needs the raw result files, so the figures in \path{report/src/figs/} are included as built PDF files.
+\item Code: verdict rules in \path{compare/metrics_summary.py} and \path{compare/scene_judge.py}; stage limits in \path{compare/run_cloud.sh}.
+\end{itemize}
+
+\end{document}

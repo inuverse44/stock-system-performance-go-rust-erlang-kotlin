@@ -1,0 +1,3 @@
+#!/bin/sh
+dir=$(cd "$(dirname "$0")" && pwd)
+exec erl -noshell -pa "$dir/ebin" -run stock_cli main -extra "$@"

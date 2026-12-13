@@ -1,0 +1,93 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python3 -I synth/test_gen_synth.py
+      - run: python3 -I synth/test_daily_schedule.py
+      - run: python3 -I compare/test_metrics.py
+      - run: python3 -I compare/test_scene_judge.py
+      - run: python3 -I synth/test_scenes.py
+      - run: python3 -I compare/test_ramp_doubling_summary.py
+      - run: scripts/test_c6.sh
+      - run: scripts/check_size.sh
+      - run: python3 -I scripts/test_check_no_japanese.py
+      - run: bash -n compare/run_cloud.sh
+      - run: python3 -I scripts/check_no_japanese.py
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: test -z "$(gofmt -l go)"
+        shell: bash
+      - run: go vet ./...
+        working-directory: go
+      - run: go test ./...
+        working-directory: go
+      - run: go build -o "$RUNNER_TEMP/stock-go" ./cmd/stock
+        working-directory: go
+      - run: ENGINE="$RUNNER_TEMP/stock-go" scripts/test_c6.sh
+      - run: ENGINE="$RUNNER_TEMP/stock-go" scripts/test_metrics_out.sh
+      - run: ENGINE="$RUNNER_TEMP/stock-go" scripts/test_synth_schedule.sh
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --release -- -D warnings
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: ENGINE="$PWD/target/release/stock-proto" ../scripts/test_c6.sh
+      - run: ENGINE="$PWD/target/release/stock-proto" ../scripts/test_metrics_out.sh
+      - run: ENGINE="$PWD/target/release/stock-proto" ../scripts/test_synth_schedule.sh
+  kotlin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: gradle test jar
+        working-directory: kotlin
+      - run: ENGINE="$PWD/scripts/stock-kt" scripts/test_c6.sh
+      - run: ENGINE="$PWD/scripts/stock-kt" scripts/test_metrics_out.sh
+      - run: ENGINE="$PWD/scripts/stock-kt" scripts/test_synth_schedule.sh
+  erlang:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: erlang
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "25"
+      - run: make test
+      - run: ENGINE="$PWD/stock-erl" ../scripts/test_c6.sh
+      - run: ENGINE="$PWD/stock-erl" ../scripts/test_metrics_out.sh
+      - run: ENGINE="$PWD/stock-erl" ../scripts/test_synth_schedule.sh

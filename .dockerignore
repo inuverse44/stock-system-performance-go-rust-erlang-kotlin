@@ -1,0 +1,7 @@
+.git
+data
+**/target
+kotlin/build
+kotlin/.gradle
+kotlin/.kotlin
+go/bin
